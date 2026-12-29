@@ -23,6 +23,7 @@ import logging
 import os
 import re
 import sqlite3
+from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -43,7 +44,11 @@ from telegram.ext import (
 
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 TZ = ZoneInfo("Asia/Tashkent")
-DB_PATH = Path(__file__).with_name("bot_multi.db")
+# Railway'da volume ulangan bo'lsa, baza o'sha yerda saqlanadi va deploydan keyin o'chmaydi.
+DB_DIR = Path(os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or Path(__file__).parent)
+DB_PATH = DB_DIR / "bot_multi.db"
+MAX_AMOUNT = 10**15
+MESSAGE_LIMIT = 4000
 DB_LOCK = RLock()
 
 logging.basicConfig(
@@ -51,6 +56,8 @@ logging.basicConfig(
     level=logging.INFO,
 )
 logger = logging.getLogger("moliya_bot")
+# httpx INFO darajasida so'rov URL'ini (ichida bot tokeni bor) logga yozadi.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 CATS = {
     "Transport": ("taksi", "benzin", "metro", "avtobus", "yandex", "yo'l", "yol"),
@@ -60,13 +67,20 @@ CATS = {
     "Salomatlik": ("dori", "shifokor", "doktor", "apteka", "kasalxona"),
 }
 
+# Yilsiz sanada oy ikki xonali (05.01), aks holda "1.5 mln" sana deb olinadi.
 DATE_RE = re.compile(
-    r"(?<!\d)(\d{1,2})\.(\d{1,2})(?:\.(\d{4}))?(?!\d)"
-)
-AMOUNT_RE = re.compile(
-    r"(?<![\w.])(\d+(?:[ ]\d{3})*(?:[,.]\d+)?)\s*(ming|mln|million|milliard|mlrd|k)?\b",
+    r"(?<![\d.,])(\d{1,2})\.(?:(\d{1,2})\.(\d{4})|(\d{2}))"
+    r"(?![.,]?\d)(?!\s*(?:ming|mln|million|milliard|mlrd|k\b))",
     re.IGNORECASE,
 )
+AMOUNT_RE = re.compile(
+    r"(?<![\w.,])"
+    r"(\d{1,3}(?:[ ]\d{3})+(?:[,.]\d+)?|\d+(?:[,.]\d+)*)"
+    r"(?:\s*(ming|mln|million|milliard|mlrd|k(?![a-z]))[a-z']*|(?=so'm|som|sum)|\b)",
+    re.IGNORECASE,
+)
+# "2 ta non 5000" dagi 2 summa emas, miqdor.
+QUANTITY_RE = re.compile(r"\s*(?:ta|dona|kg|litr|l)\b")
 
 
 # -------------------- UMUMIY YORDAMCHILAR --------------------
@@ -84,17 +98,33 @@ def fmt(amount: int) -> str:
     return f"{amount:,}".replace(",", " ") + " so'm"
 
 
+def find_amount(value: str):
+    """Summa bo'lishi mumkin bo'lgan raqamni tanlaydi."""
+    matches = list(AMOUNT_RE.finditer(value))
+    for match in matches:
+        if match.group(2):
+            return match
+    for match in matches:
+        if not QUANTITY_RE.match(value, match.end()):
+            return match
+    return None
+
+
 def parse_amount(text: str):
-    """Matndan summani so'mda ajratadi: 20 ming, 1.5 mln, 200 000."""
-    match = AMOUNT_RE.search(clean(text))
+    """Matndan summani so'mda ajratadi: 20 ming, 1.5 mln, 200 000, 150,000."""
+    match = find_amount(clean(text))
     if not match:
         return None
 
-    raw = match.group(1).replace(" ", "").replace(",", ".")
+    raw = match.group(1).replace(" ", "")
     unit = (match.group(2) or "").lower()
 
+    # Birliksiz 150,000 yoki 1.500.000 da nuqta/vergul minglik ajratgich.
+    if not unit and re.fullmatch(r"\d{1,3}(?:([.,])\d{3})(?:\1\d{3})*", raw):
+        raw = re.sub(r"[.,]", "", raw)
+
     try:
-        number = Decimal(raw)
+        number = Decimal(raw.replace(",", "."))
     except InvalidOperation:
         return None
 
@@ -108,7 +138,7 @@ def parse_amount(text: str):
     }.get(unit, 1)
 
     result = int(number * multiplier)
-    return result if result > 0 else None
+    return result if 0 < result <= MAX_AMOUNT else None
 
 
 def parse_date(text: str):
@@ -128,7 +158,7 @@ def parse_date(text: str):
         return None
 
     day = int(match.group(1))
-    month = int(match.group(2))
+    month = int(match.group(2) or match.group(4))
     year_text = match.group(3)
 
     try:
@@ -158,11 +188,17 @@ def remove_date_from_text(text: str) -> str:
 
 # -------------------- BAZA --------------------
 
+@contextmanager
 def get_db():
+    """Tranzaksiya yakunida ulanishni yopadi (sqlite3 buni o'zi qilmaydi)."""
     connection = sqlite3.connect(DB_PATH, timeout=20)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
-    return connection
+    try:
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
+        with connection:
+            yield connection
+    finally:
+        connection.close()
 
 
 def init_db():
@@ -202,6 +238,19 @@ def init_db():
 
 
 # -------------------- TELEGRAM HANDLERLARI --------------------
+
+async def reply_long(update: Update, lines: list):
+    """Telegram 4096 belgidan uzun xabarni qabul qilmaydi, bo'lib yuboramiz."""
+    chunk = ""
+    for line in lines:
+        line = line[:MESSAGE_LIMIT]
+        if chunk and len(chunk) + len(line) + 1 > MESSAGE_LIMIT:
+            await update.effective_message.reply_text(chunk)
+            chunk = ""
+        chunk = f"{chunk}\n{line}" if chunk else line
+    if chunk:
+        await update.effective_message.reply_text(chunk)
+
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = (
@@ -250,7 +299,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-        amount_match = AMOUNT_RE.search(clean(without_date))
+        amount_match = find_amount(clean(without_date))
         who = without_date[:amount_match.start()].strip(" ,.-") if amount_match else ""
         if not who:
             await update.effective_message.reply_text(
@@ -275,7 +324,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    amount = parse_amount(original)
+    amount = parse_amount(remove_date_from_text(original))
     if not amount:
         await update.effective_message.reply_text(
             "Summani topa olmadim.\nNamuna: taksi 20 ming yoki bozor 150 000"
@@ -318,7 +367,7 @@ async def hisobot(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lines = [f"📊 {now_local().strftime('%Y-%m')} oyi hisoboti"]
     lines.extend(f"• {row['cat']}: {fmt(row['total'])}" for row in rows)
     lines.append(f"\n💰 Jami: {fmt(total)}")
-    await update.effective_message.reply_text("\n".join(lines))
+    await reply_long(update, lines)
 
 
 async def bugun(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -343,7 +392,7 @@ async def bugun(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lines = ["🗓 Bugungi xarajatlar:"]
     lines.extend(f"• {row['note']} — {fmt(row['amount'])} ({row['cat']})" for row in rows)
     lines.append(f"\n💰 Jami: {fmt(total)}")
-    await update.effective_message.reply_text("\n".join(lines))
+    await reply_long(update, lines)
 
 
 async def qarzlar(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -372,7 +421,7 @@ async def qarzlar(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     lines.append(f"\nJami qarz: {fmt(total)}")
     lines.append("\nYopish: /tolandi ID")
-    await update.effective_message.reply_text("\n".join(lines))
+    await reply_long(update, lines)
 
 
 async def tolandi(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -455,7 +504,10 @@ def main():
     app.add_handler(CommandHandler("bugun", bugun))
     app.add_handler(CommandHandler("qarzlar", qarzlar))
     app.add_handler(CommandHandler("tolandi", tolandi))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    app.add_handler(MessageHandler(
+        # Tahrirlangan xabar xarajatni ikkinchi marta yozmasin.
+        filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND, on_text
+    ))
     app.add_error_handler(error_handler)
 
     if app.job_queue is None:
