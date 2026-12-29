@@ -1,6 +1,6 @@
 """
 Telegram shaxsiy moliya boti
-- Har bir foydalanuvchining tushumlari, chiqimlari va qarzlari alohida saqlanadi.
+- Har bir foydalanuvchining kirimlari, chiqimlari va qarzlari alohida saqlanadi.
 - Oylik va kunlik hisobotlar, qoldiq hisobi.
 - Olingan va berilgan qarzlar; yozuvlarni tugmalar bilan qo'shish va o'chirish.
 - Muddati kelgan qarzlar haqida kuniga bir martadan eslatma.
@@ -91,35 +91,46 @@ QUANTITY_RE = re.compile(r"\s*(?:ta|dona|kg|litr|l)\b")
 
 PAGE_SIZE = 8
 
-BTN_INCOME = "➕ Tushum"
-BTN_EXPENSE = "➖ Chiqim"
-BTN_BORROWED = "📥 Qarz oldim"
-BTN_LENT = "📤 Qarz berdim"
-BTN_REPORT = "📊 Hisobot"
-BTN_TODAY = "🗓 Bugun"
-BTN_DEBTS = "🤝 Qarzlar"
-BTN_HISTORY = "🗑 Tarix / o'chirish"
-BTN_CANCEL = "❌ Bekor qilish"
+MENU_TITLE = "Kerakli bo'limni tanlang:"
+BTN_MENU = "🏠 Menyu"
+# Pastda doim turadigan bitta tugma: bo'limlar ro'yxatini qayta ochadi.
+HOME_KEYBOARD = ReplyKeyboardMarkup([[BTN_MENU]], resize_keyboard=True)
+# Oldingi versiyaning tugmalari foydalanuvchi ekranida qolgan bo'lishi mumkin.
+OLD_BUTTONS = {
+    "➕ Tushum", "➖ Chiqim", "📥 Qarz oldim", "📤 Qarz berdim", "📊 Hisobot",
+    "🗓 Bugun", "🤝 Qarzlar", "🗑 Tarix / o'chirish", "❌ Bekor qilish",
+}
 
-MENU = ReplyKeyboardMarkup(
+MENU = InlineKeyboardMarkup([
     [
-        [BTN_INCOME, BTN_EXPENSE],
-        [BTN_BORROWED, BTN_LENT],
-        [BTN_REPORT, BTN_TODAY],
-        [BTN_DEBTS, BTN_HISTORY],
+        InlineKeyboardButton("➕ Kirim", callback_data="menu:tushum"),
+        InlineKeyboardButton("➖ Chiqim", callback_data="menu:chiqim"),
     ],
-    resize_keyboard=True,
+    [
+        InlineKeyboardButton("📥 Qarz olindi", callback_data="menu:olindi"),
+        InlineKeyboardButton("📤 Qarz berildi", callback_data="menu:berildi"),
+    ],
+    [
+        InlineKeyboardButton("🗓 Kunlik hisobot", callback_data="menu:kunlik"),
+        InlineKeyboardButton("📊 Oylik hisobot", callback_data="menu:oylik"),
+    ],
+    [
+        InlineKeyboardButton("🤝 Qarzlar", callback_data="menu:qarzlar"),
+        InlineKeyboardButton("🗑 Tarix / o'chirish", callback_data="menu:tarix"),
+    ],
+])
+CANCEL_MENU = InlineKeyboardMarkup(
+    [[InlineKeyboardButton("❌ Bekor qilish", callback_data="menu:bekor")]]
 )
-CANCEL_MENU = ReplyKeyboardMarkup([[BTN_CANCEL]], resize_keyboard=True)
 
 # Tugma bosilgandan keyin bot nimani kutayotgani.
 PROMPTS = {
-    "tushum": "➕ Tushum summasi va izohini yozing.\nNamuna: oylik 5 mln",
+    "tushum": "➕ Kirim summasi va izohini yozing.\nNamuna: oylik 5 mln",
     "chiqim": "➖ Chiqim summasi va izohini yozing.\nNamuna: taksi 20 ming",
     "olindi": "📥 Kimdan, qancha qarz oldingiz? Muddati bo'lsa qo'shing.\nNamuna: Ali 200 ming 05.01",
     "berildi": "📤 Kimga, qancha qarz berdingiz? Muddati bo'lsa qo'shing.\nNamuna: Vali 1.5 mln ertaga",
 }
-DEBT_LABELS = {"olindi": "📥 Qarz oldim", "berildi": "📤 Qarz berdim", None: "❔ Turi belgilanmagan"}
+DEBT_LABELS = {"olindi": "📥 Qarz olindi", "berildi": "📤 Qarz berildi", None: "❔ Turi belgilanmagan"}
 KIND_ICONS = {"tushum": "➕", "chiqim": "➖"}
 
 
@@ -307,7 +318,7 @@ def entry_text(row) -> str:
 
 
 def entry_buttons(row) -> InlineKeyboardMarkup:
-    other = "Chiqimga" if row["kind"] == "tushum" else "Tushumga"
+    other = "Chiqimga" if row["kind"] == "tushum" else "Kirimga"
     return InlineKeyboardMarkup([[
         button(f"🔁 {other} o'tkazish", f"swap:{row['id']}"),
         button("🗑 O'chirish", f"del:e:{row['id']}"),
@@ -374,7 +385,7 @@ def nav_row(prefix: str, page: int, pages: int) -> list:
 def history_view(user_id: int, page: int = 0):
     rows, page, pages = page_of("exp", "user_id=?", "ts DESC, id DESC", user_id, page)
     if not rows:
-        return "Hali tushum yoki chiqim yozilmagan.", None
+        return "Hali kirim yoki chiqim yozilmagan.", None
     lines = [f"📜 Tarix ({page + 1}/{pages})", "O'chirish uchun raqamni bosing.\n"]
     numbers = []
     for number, row in enumerate(rows, 1):
@@ -443,7 +454,7 @@ def report_text(user_id: int) -> str:
 
     lines = [
         f"📊 {now_local().strftime('%m.%Y')} oyi hisoboti\n",
-        f"➕ Tushum: {fmt(income)}",
+        f"➕ Kirim: {fmt(income)}",
         f"➖ Chiqim: {fmt(expense)}",
         f"🧮 Oy farqi: {fmt(income - expense)}",
     ]
@@ -466,15 +477,17 @@ def today_text(user_id: int) -> str:
             (user_id, now_local().date().isoformat()),
         ).fetchall()
     if not rows:
-        return "Bugun tushum yoki chiqim yozilmagan."
-    lines = ["🗓 Bugun:"]
-    for kind, title in (("tushum", "➕ Tushumlar"), ("chiqim", "➖ Chiqimlar")):
+        return "Bugun kirim yoki chiqim yozilmagan."
+    lines = [f"🗓 Kunlik hisobot: {now_local().strftime('%d.%m.%Y')}"]
+    for kind, title in (("tushum", "➕ Kirimlar"), ("chiqim", "➖ Chiqimlar")):
         items = [row for row in rows if row["kind"] == kind]
         if not items:
             continue
         lines.append(f"\n{title}:")
         lines.extend(f"• {short(row['note'])} — {fmt(row['amount'])}" for row in items)
         lines.append(f"Jami: {fmt(sum(row['amount'] for row in items))}")
+    totals = {kind: sum(r["amount"] for r in rows if r["kind"] == kind) for kind in ("tushum", "chiqim")}
+    lines.append(f"\n🧮 Kun farqi: {fmt(totals['tushum'] - totals['chiqim'])}")
     return "\n".join(lines)
 
 
@@ -493,17 +506,21 @@ async def reply_long(update: Update, text: str):
         await update.effective_message.reply_text(chunk)
 
 
+async def show_menu(update: Update):
+    await update.effective_message.reply_text(MENU_TITLE, reply_markup=MENU)
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop("mode", None)
     message = (
         "Assalomu alaykum! 👋\n"
-        "Men tushum, chiqim va qarzlaringizni hisoblab boraman.\n\n"
-        "Pastdagi tugmani bosib, summani yozing.\n"
-        "Tugmasiz yozsangiz chiqim hisoblanadi: taksi 20 ming\n"
-        "Qarzni shunday ham yozish mumkin: qarz Ali 200 ming 05.01\n\n"
-        "O'chirish: \"🗑 Tarix\" yoki \"🤝 Qarzlar\" tugmasi."
+        "Men kirim, chiqim va qarzlaringizni hisoblab boraman.\n\n"
+        "Bo'limni tanlab, summani yozing.\n"
+        "Bo'lim tanlamasdan yozsangiz chiqim hisoblanadi: taksi 20 ming\n"
+        "Qarzni shunday ham yozish mumkin: qarz Ali 200 ming 05.01"
     )
-    await update.effective_message.reply_text(message, reply_markup=MENU)
+    await update.effective_message.reply_text(message, reply_markup=HOME_KEYBOARD)
+    await show_menu(update)
 
 
 async def yordam(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -519,10 +536,11 @@ async def save_entry(update: Update, kind: str, amount: int, original: str):
             (user_id, now_local().isoformat(), amount, cat, original, kind),
         ).lastrowid
     row = find_row("exp", row_id, user_id)
-    title = "Tushum" if kind == "tushum" else "Chiqim"
+    title = "Kirim" if kind == "tushum" else "Chiqim"
     await update.effective_message.reply_text(
         f"✅ {title} saqlandi!\n{entry_text(row)}", reply_markup=entry_buttons(row)
     )
+    await show_menu(update)
 
 
 async def save_debt(update: Update, context: ContextTypes.DEFAULT_TYPE, direction, rest: str):
@@ -553,11 +571,11 @@ async def save_debt(update: Update, context: ContextTypes.DEFAULT_TYPE, directio
 
     row = find_row("debt", debt_id, user_id)
     hint = "" if direction else "\n\nOldingizmi yoki berdingizmi? Tugmani bosing."
-    if context.user_data.pop("mode", None):
-        await update.effective_message.reply_text("✅ Qarz saqlandi!", reply_markup=MENU)
+    context.user_data.pop("mode", None)
     await update.effective_message.reply_text(
-        debt_text(row) + hint, reply_markup=debt_buttons(row)
+        f"✅ Qarz saqlandi!\n{debt_text(row)}{hint}", reply_markup=debt_buttons(row)
     )
+    await show_menu(update)
 
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -568,22 +586,12 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     original = update.effective_message.text.strip()
     normalized = clean(original)
 
-    modes = {BTN_INCOME: "tushum", BTN_EXPENSE: "chiqim", BTN_BORROWED: "olindi", BTN_LENT: "berildi"}
-    if original in modes:
-        context.user_data["mode"] = modes[original]
-        await update.effective_message.reply_text(PROMPTS[modes[original]], reply_markup=CANCEL_MENU)
-        return
-
-    views = {BTN_REPORT: hisobot, BTN_TODAY: bugun, BTN_DEBTS: qarzlar, BTN_HISTORY: tarix}
-    if original in views:
-        if context.user_data.pop("mode", None):
-            await update.effective_message.reply_text("Kiritish bekor qilindi.", reply_markup=MENU)
-        await views[original](update, context)
-        return
-
-    if original == BTN_CANCEL:
+    if original == BTN_MENU:
         context.user_data.pop("mode", None)
-        await update.effective_message.reply_text("Bekor qilindi.", reply_markup=MENU)
+        await show_menu(update)
+        return
+    if original in OLD_BUTTONS:
+        await start(update, context)
         return
 
     mode = context.user_data.get("mode")
@@ -604,9 +612,27 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    if context.user_data.pop("mode", None):
-        await update.effective_message.reply_text("👌", reply_markup=MENU)
+    context.user_data.pop("mode", None)
     await save_entry(update, mode or "chiqim", amount, original)
+
+
+async def on_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, choice: str):
+    """"Kerakli bo'limni tanlang" ostidagi tugmalar."""
+    query = update.callback_query
+    context.user_data.pop("mode", None)
+
+    if choice in PROMPTS:
+        context.user_data["mode"] = choice
+        await query.edit_message_text(PROMPTS[choice], reply_markup=CANCEL_MENU)
+        return
+    if choice == "bekor":
+        await query.edit_message_text(MENU_TITLE, reply_markup=MENU)
+        return
+
+    views = {"kunlik": bugun, "oylik": hisobot, "qarzlar": qarzlar, "tarix": tarix}
+    if choice in views:
+        await views[choice](update, context)
+        await show_menu(update)
 
 
 async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -614,6 +640,10 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.answer()
     user_id = update.effective_user.id
     action, *args = query.data.split(":")
+
+    if action == "menu":
+        await on_menu(update, context, args[0])
+        return
 
     if action in ("hist", "debts"):
         view = history_view if action == "hist" else debts_view
