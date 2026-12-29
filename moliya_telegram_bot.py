@@ -1,8 +1,8 @@
 """
 Telegram shaxsiy moliya boti
-- Har bir foydalanuvchining xarajatlari va qarzlari alohida saqlanadi.
-- Oylik va kunlik hisobotlar.
-- Qarzlarni ko'rish va to'langan deb belgilash.
+- Har bir foydalanuvchining tushumlari, chiqimlari va qarzlari alohida saqlanadi.
+- Oylik va kunlik hisobotlar, qoldiq hisobi.
+- Olingan va berilgan qarzlar; yozuvlarni tugmalar bilan qo'shish va o'chirish.
 - Muddati kelgan qarzlar haqida kuniga bir martadan eslatma.
 
 O'rnatish:
@@ -30,10 +30,16 @@ from pathlib import Path
 from threading import RLock
 from zoneinfo import ZoneInfo
 
-from telegram import Update
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    ReplyKeyboardMarkup,
+    Update,
+)
 from telegram.error import TelegramError
 from telegram.ext import (
     Application,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -81,6 +87,40 @@ AMOUNT_RE = re.compile(
 )
 # "2 ta non 5000" dagi 2 summa emas, miqdor.
 QUANTITY_RE = re.compile(r"\s*(?:ta|dona|kg|litr|l)\b")
+
+
+PAGE_SIZE = 8
+
+BTN_INCOME = "➕ Tushum"
+BTN_EXPENSE = "➖ Chiqim"
+BTN_BORROWED = "📥 Qarz oldim"
+BTN_LENT = "📤 Qarz berdim"
+BTN_REPORT = "📊 Hisobot"
+BTN_TODAY = "🗓 Bugun"
+BTN_DEBTS = "🤝 Qarzlar"
+BTN_HISTORY = "🗑 Tarix / o'chirish"
+BTN_CANCEL = "❌ Bekor qilish"
+
+MENU = ReplyKeyboardMarkup(
+    [
+        [BTN_INCOME, BTN_EXPENSE],
+        [BTN_BORROWED, BTN_LENT],
+        [BTN_REPORT, BTN_TODAY],
+        [BTN_DEBTS, BTN_HISTORY],
+    ],
+    resize_keyboard=True,
+)
+CANCEL_MENU = ReplyKeyboardMarkup([[BTN_CANCEL]], resize_keyboard=True)
+
+# Tugma bosilgandan keyin bot nimani kutayotgani.
+PROMPTS = {
+    "tushum": "➕ Tushum summasi va izohini yozing.\nNamuna: oylik 5 mln",
+    "chiqim": "➖ Chiqim summasi va izohini yozing.\nNamuna: taksi 20 ming",
+    "olindi": "📥 Kimdan, qancha qarz oldingiz? Muddati bo'lsa qo'shing.\nNamuna: Ali 200 ming 05.01",
+    "berildi": "📤 Kimga, qancha qarz berdingiz? Muddati bo'lsa qo'shing.\nNamuna: Vali 1.5 mln ertaga",
+}
+DEBT_LABELS = {"olindi": "📥 Qarz oldim", "berildi": "📤 Qarz berdim", None: "❔ Turi belgilanmagan"}
+KIND_ICONS = {"tushum": "➕", "chiqim": "➖"}
 
 
 # -------------------- UMUMIY YORDAMCHILAR --------------------
@@ -231,18 +271,219 @@ def init_db():
         }
         if "last_reminded" not in columns:
             conn.execute("ALTER TABLE debt ADD COLUMN last_reminded TEXT")
+        # Eski qarzlarda yo'nalish noma'lum (NULL), foydalanuvchi tugma bilan belgilaydi.
+        if "direction" not in columns:
+            conn.execute("ALTER TABLE debt ADD COLUMN direction TEXT")
+
+        # Eski yozuvlarning hammasi chiqim.
+        columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(exp)").fetchall()
+        }
+        if "kind" not in columns:
+            conn.execute("ALTER TABLE exp ADD COLUMN kind TEXT NOT NULL DEFAULT 'chiqim'")
 
         conn.execute("CREATE INDEX IF NOT EXISTS idx_exp_user_ts ON exp(user_id, ts)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_debt_user_paid ON debt(user_id, paid)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_debt_due ON debt(paid, due)")
 
 
+# -------------------- MATN VA TUGMALARNI YASASH --------------------
+
+def button(text: str, data: str) -> InlineKeyboardButton:
+    return InlineKeyboardButton(text, callback_data=data)
+
+
+def day(value: str) -> str:
+    return date.fromisoformat(value[:10]).strftime("%d.%m.%Y")
+
+
+def short(value: str) -> str:
+    return value if len(value) <= 100 else value[:99] + "…"
+
+
+def entry_text(row) -> str:
+    extra = f" ({row['cat']})" if row["kind"] == "chiqim" else ""
+    return f"{KIND_ICONS[row['kind']]} {fmt(row['amount'])}{extra}\n{short(row['note'])} · {day(row['ts'])}"
+
+
+def entry_buttons(row) -> InlineKeyboardMarkup:
+    other = "Chiqimga" if row["kind"] == "tushum" else "Tushumga"
+    return InlineKeyboardMarkup([[
+        button(f"🔁 {other} o'tkazish", f"swap:{row['id']}"),
+        button("🗑 O'chirish", f"del:e:{row['id']}"),
+    ]])
+
+
+def debt_text(row) -> str:
+    due = day(row["due"]) if row["due"] else "belgilanmagan"
+    closed = "\n✅ Yopilgan" if row["paid"] else ""
+    return (
+        f"{DEBT_LABELS[row['direction']]}\n"
+        f"Kim: {short(row['who'])}\n"
+        f"Summa: {fmt(row['amount'])}\n"
+        f"Muddat: {due}{closed}"
+    )
+
+
+def debt_buttons(row) -> InlineKeyboardMarkup:
+    debt_id = row["id"]
+    delete = button("🗑 O'chirish", f"del:d:{debt_id}")
+    if row["paid"]:
+        return InlineKeyboardMarkup([[button("↩️ Qayta ochish", f"open:{debt_id}"), delete]])
+    keys = []
+    if row["direction"] is None:
+        keys.append([
+            button("📥 Men oldim", f"dir:olindi:{debt_id}"),
+            button("📤 Men berdim", f"dir:berildi:{debt_id}"),
+        ])
+    keys.append([button("✅ Yopildi", f"pay:{debt_id}"), delete])
+    return InlineKeyboardMarkup(keys)
+
+
+def find_row(table: str, row_id: int, user_id: int):
+    """Faqat shu foydalanuvchining yozuvini qaytaradi."""
+    with DB_LOCK, get_db() as conn:
+        return conn.execute(
+            f"SELECT * FROM {table} WHERE id=? AND user_id=?", (row_id, user_id)
+        ).fetchone()
+
+
+def page_of(table: str, where: str, order: str, user_id: int, page: int):
+    with DB_LOCK, get_db() as conn:
+        count = conn.execute(
+            f"SELECT COUNT(*) FROM {table} WHERE {where}", (user_id,)
+        ).fetchone()[0]
+        pages = max(1, (count + PAGE_SIZE - 1) // PAGE_SIZE)
+        page = max(0, min(page, pages - 1))
+        rows = conn.execute(
+            f"SELECT * FROM {table} WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?",
+            (user_id, PAGE_SIZE, page * PAGE_SIZE),
+        ).fetchall()
+    return rows, page, pages
+
+
+def nav_row(prefix: str, page: int, pages: int) -> list:
+    row = []
+    if page > 0:
+        row.append(button("◀️ Oldingi", f"{prefix}:{page - 1}"))
+    if page < pages - 1:
+        row.append(button("Keyingi ▶️", f"{prefix}:{page + 1}"))
+    return row
+
+
+def history_view(user_id: int, page: int = 0):
+    rows, page, pages = page_of("exp", "user_id=?", "ts DESC, id DESC", user_id, page)
+    if not rows:
+        return "Hali tushum yoki chiqim yozilmagan.", None
+    lines = [f"📜 Tarix ({page + 1}/{pages})", "O'chirish uchun raqamni bosing.\n"]
+    numbers = []
+    for number, row in enumerate(rows, 1):
+        lines.append(f"{number}. {entry_text(row)}")
+        numbers.append(button(str(number), f"show:e:{row['id']}"))
+    keys = [numbers[i:i + 4] for i in range(0, len(numbers), 4)]
+    keys.append(nav_row("hist", page, pages))
+    return "\n".join(lines), InlineKeyboardMarkup([k for k in keys if k])
+
+
+def debts_view(user_id: int, page: int = 0):
+    rows, page, pages = page_of(
+        "debt", "user_id=? AND paid=0",
+        "CASE WHEN due IS NULL THEN 1 ELSE 0 END, due, id", user_id, page,
+    )
+    if not rows:
+        return "🎉 Yopilmagan qarzlar yo'q.", None
+    with DB_LOCK, get_db() as conn:
+        totals = dict(conn.execute(
+            "SELECT direction, SUM(amount) FROM debt WHERE user_id=? AND paid=0 GROUP BY direction",
+            (user_id,),
+        ).fetchall())
+    lines = [f"🤝 Yopilmagan qarzlar ({page + 1}/{pages})\n"]
+    numbers = []
+    for number, row in enumerate(rows, 1):
+        due = day(row["due"]) if row["due"] else "muddatsiz"
+        lines.append(
+            f"{number}. {DEBT_LABELS[row['direction']]}: {short(row['who'])}\n"
+            f"    {fmt(row['amount'])} · {due}"
+        )
+        numbers.append(button(str(number), f"show:d:{row['id']}"))
+    lines.append(f"\n📥 Men qaytarishim kerak: {fmt(totals.get('olindi', 0))}")
+    lines.append(f"📤 Menga qaytarishlari kerak: {fmt(totals.get('berildi', 0))}")
+    if totals.get(None):
+        lines.append(f"❔ Turi belgilanmagan: {fmt(totals[None])}")
+    lines.append("\nYopish yoki o'chirish uchun raqamni bosing.")
+    keys = [numbers[i:i + 4] for i in range(0, len(numbers), 4)]
+    keys.append(nav_row("debts", page, pages))
+    return "\n".join(lines), InlineKeyboardMarkup([k for k in keys if k])
+
+
+def report_text(user_id: int) -> str:
+    month = now_local().strftime("%Y-%m")
+    with DB_LOCK, get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT kind, cat, SUM(amount) AS total FROM exp
+            WHERE user_id=? AND ts LIKE ?
+            GROUP BY kind, cat ORDER BY total DESC
+            """,
+            (user_id, month + "%"),
+        ).fetchall()
+        everything = dict(conn.execute(
+            "SELECT kind, SUM(amount) FROM exp WHERE user_id=? GROUP BY kind", (user_id,)
+        ).fetchall())
+        debts = dict(conn.execute(
+            "SELECT direction, SUM(amount) FROM debt WHERE user_id=? AND paid=0 GROUP BY direction",
+            (user_id,),
+        ).fetchall())
+
+    income = sum(row["total"] for row in rows if row["kind"] == "tushum")
+    expenses = [row for row in rows if row["kind"] == "chiqim"]
+    expense = sum(row["total"] for row in expenses)
+    borrowed, lent = debts.get("olindi", 0), debts.get("berildi", 0)
+    balance = everything.get("tushum", 0) - everything.get("chiqim", 0)
+
+    lines = [
+        f"📊 {now_local().strftime('%m.%Y')} oyi hisoboti\n",
+        f"➕ Tushum: {fmt(income)}",
+        f"➖ Chiqim: {fmt(expense)}",
+        f"🧮 Oy farqi: {fmt(income - expense)}",
+    ]
+    if expenses:
+        lines.append("\nChiqim turlari:")
+        lines.extend(f"• {row['cat']}: {fmt(row['total'])}" for row in expenses)
+    lines.append(f"\n📥 Men qarzman: {fmt(borrowed)}")
+    lines.append(f"📤 Menga qarz: {fmt(lent)}")
+    if debts.get(None):
+        lines.append(f"❔ Turi belgilanmagan qarz: {fmt(debts[None])} (hisobga qo'shilmagan)")
+    # Olingan qarz qo'ldagi pulni ko'paytiradi, berilgani kamaytiradi.
+    lines.append(f"\n💰 Qo'lda bo'lishi kerak (butun davr): {fmt(balance + borrowed - lent)}")
+    return "\n".join(lines)
+
+
+def today_text(user_id: int) -> str:
+    with DB_LOCK, get_db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM exp WHERE user_id=? AND substr(ts,1,10)=? ORDER BY ts DESC",
+            (user_id, now_local().date().isoformat()),
+        ).fetchall()
+    if not rows:
+        return "Bugun tushum yoki chiqim yozilmagan."
+    lines = ["🗓 Bugun:"]
+    for kind, title in (("tushum", "➕ Tushumlar"), ("chiqim", "➖ Chiqimlar")):
+        items = [row for row in rows if row["kind"] == kind]
+        if not items:
+            continue
+        lines.append(f"\n{title}:")
+        lines.extend(f"• {short(row['note'])} — {fmt(row['amount'])}" for row in items)
+        lines.append(f"Jami: {fmt(sum(row['amount'] for row in items))}")
+    return "\n".join(lines)
+
+
 # -------------------- TELEGRAM HANDLERLARI --------------------
 
-async def reply_long(update: Update, lines: list):
+async def reply_long(update: Update, text: str):
     """Telegram 4096 belgidan uzun xabarni qabul qilmaydi, bo'lib yuboramiz."""
     chunk = ""
-    for line in lines:
+    for line in text.split("\n"):
         line = line[:MESSAGE_LIMIT]
         if chunk and len(chunk) + len(line) + 1 > MESSAGE_LIMIT:
             await update.effective_message.reply_text(chunk)
@@ -253,28 +494,70 @@ async def reply_long(update: Update, lines: list):
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.pop("mode", None)
     message = (
         "Assalomu alaykum! 👋\n"
-        "Men xarajat va qarzlaringizni hisoblab boraman.\n\n"
-        "📝 Xarajat yozish:\n"
-        "• taksi 20 ming\n"
-        "• bozor 150 000\n"
-        "• dori 45 ming\n\n"
-        "🤝 Qarz yozish:\n"
-        "• qarz Ali 200 ming 05.01\n"
-        "• qarz Vali 1.5 mln ertaga\n\n"
-        "📊 Buyruqlar:\n"
-        "/hisobot — shu oy hisoboti\n"
-        "/bugun — bugungi xarajatlar\n"
-        "/qarzlar — yopilmagan qarzlar\n"
-        "/tolandi ID — qarzni yopish\n"
-        "/yordam — qo'llanma"
+        "Men tushum, chiqim va qarzlaringizni hisoblab boraman.\n\n"
+        "Pastdagi tugmani bosib, summani yozing.\n"
+        "Tugmasiz yozsangiz chiqim hisoblanadi: taksi 20 ming\n"
+        "Qarzni shunday ham yozish mumkin: qarz Ali 200 ming 05.01\n\n"
+        "O'chirish: \"🗑 Tarix\" yoki \"🤝 Qarzlar\" tugmasi."
     )
-    await update.effective_message.reply_text(message)
+    await update.effective_message.reply_text(message, reply_markup=MENU)
 
 
 async def yordam(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await start(update, context)
+
+
+async def save_entry(update: Update, kind: str, amount: int, original: str):
+    user_id = update.effective_user.id
+    cat = category(original) if kind == "chiqim" else "Tushum"
+    with DB_LOCK, get_db() as conn:
+        row_id = conn.execute(
+            "INSERT INTO exp(user_id, ts, amount, cat, note, kind) VALUES(?,?,?,?,?,?)",
+            (user_id, now_local().isoformat(), amount, cat, original, kind),
+        ).lastrowid
+    row = find_row("exp", row_id, user_id)
+    title = "Tushum" if kind == "tushum" else "Chiqim"
+    await update.effective_message.reply_text(
+        f"✅ {title} saqlandi!\n{entry_text(row)}", reply_markup=entry_buttons(row)
+    )
+
+
+async def save_debt(update: Update, context: ContextTypes.DEFAULT_TYPE, direction, rest: str):
+    user_id = update.effective_user.id
+    due = parse_date(rest)
+    without_date = remove_date_from_text(rest)
+    amount = parse_amount(without_date)
+
+    if not amount:
+        await update.effective_message.reply_text(
+            "Qarz summasini aniqlay olmadim.\nNamuna: Ali 200 ming 05.01"
+        )
+        return
+
+    amount_match = find_amount(clean(without_date))
+    who = without_date[:amount_match.start()].strip(" ,.-") if amount_match else ""
+    if not who:
+        await update.effective_message.reply_text(
+            "Qarz kimga yoki kimdan ekanini summadan oldin yozing.\nNamuna: Ali 200 ming 05.01"
+        )
+        return
+
+    with DB_LOCK, get_db() as conn:
+        debt_id = conn.execute(
+            "INSERT INTO debt(user_id, who, amount, due, direction) VALUES(?,?,?,?,?)",
+            (user_id, who, amount, due.isoformat() if due else None, direction),
+        ).lastrowid
+
+    row = find_row("debt", debt_id, user_id)
+    hint = "" if direction else "\n\nOldingizmi yoki berdingizmi? Tugmani bosing."
+    if context.user_data.pop("mode", None):
+        await update.effective_message.reply_text("✅ Qarz saqlandi!", reply_markup=MENU)
+    await update.effective_message.reply_text(
+        debt_text(row) + hint, reply_markup=debt_buttons(row)
+    )
 
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -285,43 +568,33 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     original = update.effective_message.text.strip()
     normalized = clean(original)
 
+    modes = {BTN_INCOME: "tushum", BTN_EXPENSE: "chiqim", BTN_BORROWED: "olindi", BTN_LENT: "berildi"}
+    if original in modes:
+        context.user_data["mode"] = modes[original]
+        await update.effective_message.reply_text(PROMPTS[modes[original]], reply_markup=CANCEL_MENU)
+        return
+
+    views = {BTN_REPORT: hisobot, BTN_TODAY: bugun, BTN_DEBTS: qarzlar, BTN_HISTORY: tarix}
+    if original in views:
+        if context.user_data.pop("mode", None):
+            await update.effective_message.reply_text("Kiritish bekor qilindi.", reply_markup=MENU)
+        await views[original](update, context)
+        return
+
+    if original == BTN_CANCEL:
+        context.user_data.pop("mode", None)
+        await update.effective_message.reply_text("Bekor qilindi.", reply_markup=MENU)
+        return
+
+    mode = context.user_data.get("mode")
+
     # Qarz: "qarz Ali 200 ming 05.01"
     if normalized.startswith("qarz "):
-        rest = original.strip()[5:].strip()
-        due = parse_date(rest)
-        without_date = remove_date_from_text(rest)
-        amount = parse_amount(without_date)
-
-        if not amount:
-            await update.effective_message.reply_text(
-                "Qarz summasini aniqlay olmadim.\n"
-                "Namuna: qarz Ali 200 ming 05.01"
-            )
-            return
-
-        amount_match = find_amount(clean(without_date))
-        who = without_date[:amount_match.start()].strip(" ,.-") if amount_match else ""
-        if not who:
-            await update.effective_message.reply_text(
-                "Qarz kimga yoki kimdan ekanini yozing.\n"
-                "Namuna: qarz Ali 200 ming 05.01"
-            )
-            return
-
-        with DB_LOCK, get_db() as conn:
-            cursor = conn.execute(
-                "INSERT INTO debt(user_id, who, amount, due) VALUES(?,?,?,?)",
-                (user_id, who, amount, due.isoformat() if due else None),
-            )
-            debt_id = cursor.lastrowid
-
-        await update.effective_message.reply_text(
-            f"✅ Qarz saqlandi!\n"
-            f"ID: {debt_id}\n"
-            f"Kim: {who}\n"
-            f"Summa: {fmt(amount)}\n"
-            f"Muddat: {due.strftime('%d.%m.%Y') if due else 'belgilanmagan'}"
-        )
+        direction = mode if mode in ("olindi", "berildi") else None
+        await save_debt(update, context, direction, original[5:].strip())
+        return
+    if mode in ("olindi", "berildi"):
+        await save_debt(update, context, mode, original)
         return
 
     amount = parse_amount(remove_date_from_text(original))
@@ -331,97 +604,80 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    cat = category(original)
-    with DB_LOCK, get_db() as conn:
-        conn.execute(
-            "INSERT INTO exp(user_id, ts, amount, cat, note) VALUES(?,?,?,?,?)",
-            (user_id, now_local().isoformat(), amount, cat, original),
-        )
+    if context.user_data.pop("mode", None):
+        await update.effective_message.reply_text("👌", reply_markup=MENU)
+    await save_entry(update, mode or "chiqim", amount, original)
 
-    await update.effective_message.reply_text(
-        f"✅ Xarajat saqlandi!\nSumma: {fmt(amount)}\nKategoriya: {cat}"
-    )
+
+async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    user_id = update.effective_user.id
+    action, *args = query.data.split(":")
+
+    if action in ("hist", "debts"):
+        view = history_view if action == "hist" else debts_view
+        text, keys = view(user_id, int(args[0]))
+        await query.edit_message_text(text, reply_markup=keys)
+        return
+
+    row_id = int(args[-1])
+    is_debt = action in ("pay", "open", "dir") or args[0] == "d"
+    table = "debt" if is_debt else "exp"
+    show, keyboard = (debt_text, debt_buttons) if is_debt else (entry_text, entry_buttons)
+
+    row = find_row(table, row_id, user_id)
+    if row is None:
+        await query.edit_message_text("Bu yozuv allaqachon o'chirilgan.")
+        return
+
+    if action == "del":
+        await query.edit_message_text(
+            f"{show(row)}\n\nRostdan ham o'chirilsinmi?",
+            reply_markup=InlineKeyboardMarkup([[
+                button("Ha, o'chirilsin", f"yes:{args[0]}:{row_id}"),
+                button("Yo'q", f"show:{args[0]}:{row_id}"),
+            ]]),
+        )
+        return
+
+    if action == "yes":
+        with DB_LOCK, get_db() as conn:
+            conn.execute(f"DELETE FROM {table} WHERE id=? AND user_id=?", (row_id, user_id))
+        await query.edit_message_text(f"🗑 O'chirildi:\n{show(row)}")
+        return
+
+    if action != "show":
+        with DB_LOCK, get_db() as conn:
+            if action == "swap":
+                kind = "chiqim" if row["kind"] == "tushum" else "tushum"
+                cat = category(row["note"]) if kind == "chiqim" else "Tushum"
+                conn.execute("UPDATE exp SET kind=?, cat=? WHERE id=?", (kind, cat, row_id))
+            elif action in ("pay", "open"):
+                conn.execute("UPDATE debt SET paid=? WHERE id=?", (int(action == "pay"), row_id))
+            elif action == "dir" and args[0] in ("olindi", "berildi"):
+                conn.execute("UPDATE debt SET direction=? WHERE id=?", (args[0], row_id))
+        row = find_row(table, row_id, user_id)
+
+    await query.edit_message_text(show(row), reply_markup=keyboard(row))
 
 
 async def hisobot(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    month = now_local().strftime("%Y-%m")
-
-    with DB_LOCK, get_db() as conn:
-        rows = conn.execute(
-            """
-            SELECT cat, SUM(amount) AS total
-            FROM exp
-            WHERE user_id=? AND ts LIKE ?
-            GROUP BY cat
-            ORDER BY total DESC
-            """,
-            (user_id, month + "%"),
-        ).fetchall()
-
-    if not rows:
-        await update.effective_message.reply_text("Bu oy xarajatlar hali yozilmagan.")
-        return
-
-    total = sum(row["total"] for row in rows)
-    lines = [f"📊 {now_local().strftime('%Y-%m')} oyi hisoboti"]
-    lines.extend(f"• {row['cat']}: {fmt(row['total'])}" for row in rows)
-    lines.append(f"\n💰 Jami: {fmt(total)}")
-    await reply_long(update, lines)
+    await reply_long(update, report_text(update.effective_user.id))
 
 
 async def bugun(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    today = now_local().date().isoformat()
-
-    with DB_LOCK, get_db() as conn:
-        rows = conn.execute(
-            """
-            SELECT amount, cat, note FROM exp
-            WHERE user_id=? AND substr(ts,1,10)=?
-            ORDER BY ts DESC
-            """,
-            (user_id, today),
-        ).fetchall()
-
-    if not rows:
-        await update.effective_message.reply_text("Bugun xarajat yozilmagan.")
-        return
-
-    total = sum(row["amount"] for row in rows)
-    lines = ["🗓 Bugungi xarajatlar:"]
-    lines.extend(f"• {row['note']} — {fmt(row['amount'])} ({row['cat']})" for row in rows)
-    lines.append(f"\n💰 Jami: {fmt(total)}")
-    await reply_long(update, lines)
+    await reply_long(update, today_text(update.effective_user.id))
 
 
 async def qarzlar(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    with DB_LOCK, get_db() as conn:
-        rows = conn.execute(
-            """
-            SELECT id, who, amount, due FROM debt
-            WHERE user_id=? AND paid=0
-            ORDER BY CASE WHEN due IS NULL THEN 1 ELSE 0 END, due, id
-            """,
-            (user_id,),
-        ).fetchall()
+    text, keys = debts_view(update.effective_user.id)
+    await update.effective_message.reply_text(text, reply_markup=keys)
 
-    if not rows:
-        await update.effective_message.reply_text("🎉 Yopilmagan qarzlar yo'q.")
-        return
 
-    total = sum(row["amount"] for row in rows)
-    lines = ["🤝 Yopilmagan qarzlar:"]
-    for row in rows:
-        due_text = row["due"] or "belgilanmagan"
-        lines.append(
-            f"ID: {row['id']} | {row['who']}\n"
-            f"   {fmt(row['amount'])} | Muddat: {due_text}"
-        )
-    lines.append(f"\nJami qarz: {fmt(total)}")
-    lines.append("\nYopish: /tolandi ID")
-    await reply_long(update, lines)
+async def tarix(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text, keys = history_view(update.effective_user.id)
+    await update.effective_message.reply_text(text, reply_markup=keys)
 
 
 async def tolandi(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -452,8 +708,7 @@ async def eslatma(context: ContextTypes.DEFAULT_TYPE):
     with DB_LOCK, get_db() as conn:
         rows = conn.execute(
             """
-            SELECT id, user_id, who, amount, due
-            FROM debt
+            SELECT * FROM debt
             WHERE paid=0 AND due IS NOT NULL AND due<=?
               AND (last_reminded IS NULL OR last_reminded<>?)
             """,
@@ -471,13 +726,8 @@ async def eslatma(context: ContextTypes.DEFAULT_TYPE):
         try:
             await context.bot.send_message(
                 chat_id=row["user_id"],
-                text=(
-                    f"⏰ Qarz eslatmasi!\n"
-                    f"Kim: {row['who']}\n"
-                    f"Summa: {fmt(row['amount'])}\n"
-                    f"Muddat: {row['due']}\n"
-                    f"Yopish: /tolandi {row['id']}"
-                ),
+                text=f"⏰ Qarz eslatmasi!\n{debt_text(row)}",
+                reply_markup=debt_buttons(row),
             )
         except TelegramError as exc:
             logger.warning("Eslatma yuborilmadi (user_id=%s): %s", row["user_id"], exc)
@@ -504,6 +754,8 @@ def main():
     app.add_handler(CommandHandler("bugun", bugun))
     app.add_handler(CommandHandler("qarzlar", qarzlar))
     app.add_handler(CommandHandler("tolandi", tolandi))
+    app.add_handler(CommandHandler("tarix", tarix))
+    app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(
         # Tahrirlangan xabar xarajatni ikkinchi marta yozmasin.
         filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND, on_text
